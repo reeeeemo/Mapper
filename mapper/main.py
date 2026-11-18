@@ -35,13 +35,24 @@ class MapperNode(Node):
             self.get_logger().error('No MISSION_COUNT -- is a fence uploaded?')
             return
 
-        print(msg)
         poly = Polygon()
         for i in range(msg.count):
             self.conn.mav.mission_request_int_send(self.conn.target_system, self.conn.target_component, i, FENCE)
             it = self.conn.recv_match(type="MISSION_ITEM_INT", blocking=True, timeout=5)
-            print(it)
 
+            if it is None:
+                self.get_logger().error(f"Timed out on item {i}")
+                return
+            if it.command == VERTEX:
+                poly.points.append(Point32(x=it.x / 1e7, y=it.y / 1e7, z=0.0)) 
+
+        self.conn.mav.mission_ack_send(
+            self.conn.target_system, self.conn.target_component,
+            mavutil.mavlink.MAV_MISSION_ACCEPTED, FENCE
+        )
+
+        self.pub.publish(poly)
+        self.get_logger().info(f"Published polygon with {len(poly.points)} vertices")
 
 def main(args=None):
     rclpy.init(args=args)
