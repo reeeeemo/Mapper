@@ -2,7 +2,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSHistoryPolicy, QoSReliabilityPolicy
 from pymavlink import mavutil
-from geometry_msgs.msg import Polygon, Point32
+from geometry_msgs.msg import Polygon, Point32, PointStamped
 import numpy as np
 
 from px4_msgs.msg import VehicleLocalPosition
@@ -58,7 +58,7 @@ class MapperNode(Node):
             qos_profile_pub
         )
         self.cell_pub = self.create_publisher(
-            Point32,
+            PointStamped,
             "mapper/target_cell",
             qos_profile_pub
         )
@@ -81,7 +81,7 @@ class MapperNode(Node):
         self.create_timer(2.0, self.target_cell_callback)
 
     def conf_map_callback(self):
-        """Publish confidence map."""
+        """Publish confidence map. Assumes ENU for conversion."""
         if self._grid.filter is None:
             return
         _map = OccupancyGrid()
@@ -89,8 +89,8 @@ class MapperNode(Node):
         _map.header.frame_id = "map"
 
         _map.info.resolution = float(self._grid.cell_size)
-        _map.info.width = self._grid.n_cols
         _map.info.height = self._grid.n_rows
+        _map.info.width = self._grid.n_cols
         _map.info.origin.position.x = float(self._grid.xmin)
         _map.info.origin.position.y = float(self._grid.ymin)
         _map.info.origin.orientation.w = 1.0
@@ -130,7 +130,12 @@ class MapperNode(Node):
         cx, cy = self._grid.cell_cx[r, c], self._grid.cell_cy[r, c]
 
         self.cur_cell = (r, c)
-        self.cell_pub.publish(Point32(x=float(cx), y=float(cy), z=0.0))
+
+        msg = PointStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = "map"
+        msg.point.x, msg.point.y, msg.point.z = float(cx), float(cy), 0.0
+        self.cell_pub.publish(msg)
 
     def read_polygon(self):
         """Read polygon from the GCS mission."""
