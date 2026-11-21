@@ -5,20 +5,17 @@ from pymavlink import mavutil
 from geometry_msgs.msg import Polygon, Point32
 import numpy as np
 
-import matplotlib
-matplotlib.use("Agg")
-from matplotlib.path import Path
-from matplotlib.transforms import Bbox
-import matplotlib.pyplot as plt
-
-from mapper.filter import CertaintyKalmanFilter
-
 from px4_msgs.msg import VehicleLocalPosition
+from nav_msgs.msg import OccupancyGrid
 
+from mapper.grid import Grid
+
+### mavlink / other constants ###
 FENCE = mavutil.mavlink.MAV_MISSION_TYPE_FENCE
 VERTEX = mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION
+R = 6378137.0  # earth mean rad (6,371,000 meters)
+CAMERA_TILT = 45.0
 
-R = 6378137.0
 def latlon_to_ned(lat, lon, lat0, lon0):
     """Converts lat, lon distances into north east coordinates."""
     north = np.radians(lat - lat0) * R
@@ -48,16 +45,21 @@ class MapperNode(Node):
             px4_qos
         )
 
-        ### publish for polygon ###
+        ### publish for conf map + current target cell ###
         qos_profile_pub = QoSProfile(
             durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
-            reliability=QoSReliabilityPolicy.BEST_EFFORT,
+            reliability=QoSReliabilityPolicy.RELIABLE,
             history=QoSHistoryPolicy.KEEP_LAST,
             depth=1
         )
-        self.pub = self.create_publisher(
-            Polygon, 
-            'search_polygon', 
+        self.conf_pub = self.create_publisher(
+            OccupancyGrid,
+            "mapper/confidence_grid",
+            qos_profile_pub
+        )
+        self.cell_pub = self.create_publisher(
+            Point32,
+            "mapper/target_cell",
             qos_profile_pub
         )
 
@@ -65,25 +67,78 @@ class MapperNode(Node):
         self.conn.wait_heartbeat()
         self.get_logger().info("MAVlink connected")
 
-        self.last = None
-        self.poly, self.poly_msg = None, None
-        self.xmin, self.ymin = None, None
-        self.inside_cells, self.cells = None, None
-        self.n_cols, self.n_rows = 0, 0
-        self.cell_size = 3  # meters
+        ### load up all polygon vars and start waiting for mission ###
+        self._grid = Grid()
+        self.poly_msg = None
+        self.cur_cell = None  # r, c
 
-        self.drone_ned = np.zeros(2)  # x, y
-        self.heading = np.zeros(2)  # yaw, rad
+        self.drone_ned = np.zeros(3)  # x, y, z
+        self.heading = 0.0
         self.ref_lat, self.ref_lon = None, None
 
-        self.create_timer(2.0, self.read_polygon)
+        self.poly_timer = self.create_timer(2.0, self.read_polygon)
+        self.create_timer(2.0, self.conf_map_callback)
+        self.create_timer(2.0, self.target_cell_callback)
+
+    def conf_map_callback(self):
+        """Publish confidence map."""
+        if self._grid.filter is None:
+            return
+        _map = OccupancyGrid()
+        _map.header.stamp = self.get_clock().now().to_msg()
+        _map.header.frame_id = "map"
+
+        _map.info.resolution = float(self._grid.cell_size)
+        _map.info.width = self._grid.n_cols
+        _map.info.height = self._grid.n_rows
+        _map.info.origin.position.x = float(self._grid.xmin)
+        _map.info.origin.position.y = float(self._grid.ymin)
+        _map.info.origin.orientation.w = 1.0
+
+        conf = np.round(self._grid.confidence*100).astype(np.int8)
+        conf[~self._grid.inside_cells] = -1
+        _map.data = conf.ravel().tolist()
+
+        self.conf_pub.publish(_map)
+
+    def target_cell_callback(self):
+        """Publish target cell."""
+        ### checks whether drone arrived in cell or confidence is above threshold ###
+        if self._grid.filter is None:
+            return
+
+        if self.cur_cell is not None:
+            cell_pos = np.array(self._grid.cell_to_ned(*self.cur_cell))
+            arrived = np.linalg.norm(cell_pos - self.drone_ned[:2]) < self._grid.cell_size
+            done_with_it = self._grid.confidence[*self.cur_cell] > 0.95
+            if not (done_with_it or arrived):
+                return
+
+        ### pick new cell to target, mask out any out of FOV ###
+        # tiebreaker is dist, main qualifier is confidence
+        dist = np.hypot(self._grid.cell_cx - self.drone_ned[0], self._grid.cell_cy - self.drone_ned[1])
+        near_edge = np.maximum(
+            self._grid.cell_size, 
+            -self.drone_ned[2] / np.tan(np.radians(CAMERA_TILT + 29))
+        )
+        viewable = dist > near_edge
+
+        conf_m = np.where(self._grid.inside_cells & viewable, self._grid.confidence > 0.95, np.inf)
+        order = np.lexsort((dist.reshape(-1), conf_m.reshape(-1)), axis=-1)[:1]
+        row, col = np.unravel_index(order, (self._grid.n_rows, self._grid.n_cols))
+        r, c = int(row[0]), int(col[0])
+        cx, cy = self._grid.cell_cx[r, c], self._grid.cell_cy[r, c]
+
+        self.cur_cell = (r, c)
+        self.cell_pub.publish(Point32(x=float(cx), y=float(cy), z=0.0))
 
     def read_polygon(self):
-        """Read polygon from the GCS."""
+        """Read polygon from the GCS mission."""
         if self.ref_lat is None:
             self.get_logger().info("Waiting for PX4 origin...")
             return
 
+        ### request for mavlink mission ###
         self.conn.mav.mission_request_list_send(self.conn.target_system, self.conn.target_component, FENCE)
         msg = self.conn.recv_match(type="MISSION_COUNT", blocking=True, timeout=5)
 
@@ -91,6 +146,7 @@ class MapperNode(Node):
             self.get_logger().error('No MISSION_COUNT -- is a fence uploaded?')
             return
 
+        ### for each item in the mission find vertex and set geofence ###
         poly = Polygon()
         for i in range(msg.count):
             self.conn.mav.mission_request_int_send(self.conn.target_system, self.conn.target_component, i, FENCE)
@@ -107,77 +163,18 @@ class MapperNode(Node):
 
         self.poly_msg = poly
         self.poly = np.array([[p.x, p.y] for p in poly.points])
-        self.inside_cells
-        if len(self.poly):
-            self.generate_grid()
-
-    def generate_grid(self):
-        """Generate fishnet grid + init filter over polygon."""
-
-        self.xmin, self.ymin = self.poly.min(axis=0)
-        xmax, ymax = self.poly.max(axis=0)
-        self.n_cols = int(np.ceil(((xmax - self.xmin) / self.cell_size).max()))
-        self.n_rows = int(np.ceil(((ymax - self.ymin) / self.cell_size).max()))
-
-        xs = self.xmin + np.arange(self.n_cols) * self.cell_size
-        ys = self.ymin + np.arange(self.n_rows) * self.cell_size
-        XX, YY = np.meshgrid(xs, ys)
-        polygon_path = Path(self.poly)
-
-        ### set all cells (inside/outside poly) & filter confidences ###
-        self.cells = np.stack([YY, XX], axis=-1)
-        self.inside_cells = np.array([
-            polygon_path.intersects_bbox(Bbox.from_bounds(x, y, self.cell_size, self.cell_size))
-            for x, y in zip(XX.ravel(), YY.ravel())
-        ]).reshape(self.n_rows, self.n_cols)
-        self.filter = CertaintyKalmanFilter((self.n_rows, self.n_cols), R=0.5)
-
-        self.plot_to_file()
-        self.pub.publish(self.poly_msg)
-
-    def cell_to_ned(self, row, col):
-        """Center of cell (row, col) in NED."""
-        x = self.xmin + (col + 0.5) * self.cell_size
-        y = self.ymin + (row + 0.5) * self.cell_size
-        return x, y
-
-    def get_cur_cell(self, x, y):
-        """Get mapped cell row, col from world x, y."""
-        gx, gy = x - self.xmin, y - self.ymin
-        col = int(gx // self.cell_size)
-        row = int(gy // self.cell_size)
-        valid = 0 <= row < self.n_rows and 0 <= col < self.n_cols
-        return row, col, valid
-
-    def confidence(self):
-        """Get confidence of all cells in grid."""
-        return 1 - self.filter.P
+        if len(self.poly) >= 3:
+            self._grid.load_poly(self.poly)
+            self._grid.plot_to_file()
+            self.poly_timer.cancel()
 
     def local_position_callback(self, msg):
         """Gets local NED drone pos and heading."""
         if msg.xy_global and self.ref_lat is None:
             self.ref_lat, self.ref_lon = msg.ref_lat, msg.ref_lon
-        self.drone_ned = np.array([msg.x, msg.y])
+        self.drone_ned = np.array([msg.x, msg.y, msg.z])
         self.heading = msg.heading
 
-    def plot_to_file(self):
-        if self.poly is None:
-            return
-
-        fig, ax = plt.subplots(figsize=(8,8), dpi=120)
-        xe = self.xmin + np.arange(self.n_cols + 1) * self.cell_size
-        ye = self.ymin + np.arange(self.n_rows + 1) * self.cell_size
-        
-        conf = np.where(self.inside_cells, self.confidence(), np.nan)
-        mesh = ax.pcolormesh(xe, ye, conf, shading='flat')
-        fig.colorbar(mesh, ax=ax, label='confidence')
-
-        ax.plot(*np.vstack([self.poly, self.poly[:1]]).T, 'r-', lw=1.5)
-        ax.set_aspect('equal')
-        ax.set_xlabel('north (m)')
-        ax.set_ylabel('east (m)')
-        fig.savefig('./fig.png')
-        plt.close(fig)
 
 def main(args=None):
     rclpy.init(args=args)

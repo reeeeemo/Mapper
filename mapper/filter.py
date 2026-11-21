@@ -1,5 +1,4 @@
 import numpy as np
-import matplotlib.pyplot as plt
 
 
 class CertaintyKalmanFilter:
@@ -19,8 +18,6 @@ class CertaintyKalmanFilter:
         self.P[i] = (1 - K) * P
         return self.x[i]
     
-    def reset(self, i: list[int] = None):
-        if i is None:
-            i = np.arange(0, self.shape[0])
-        self.P[i] = 1.0
-        self.x[i] = 0.5
+    def reset(self):
+        self.P[:] = 1.0
+        self.x[:] = 0.5
