@@ -76,7 +76,7 @@ class MapperNode(Node):
         self.heading = 0.0
         self.ref_lat, self.ref_lon = None, None
 
-        self.poly_timer = self.create_timer(2.0, self.read_polygon)
+        self.poly_timer = self.create_timer(5.0, self.read_polygon)
         self.create_timer(2.0, self.conf_map_callback)
         self.create_timer(2.0, self.target_cell_callback)
 
@@ -166,12 +166,19 @@ class MapperNode(Node):
             mavutil.mavlink.MAV_MISSION_ACCEPTED, FENCE
         )
 
+        new_poly = np.array([[p.x, p.y] for p in poly.points])
+        if len(new_poly) < 3:
+            return
+
+        if self._grid.poly is not None and np.array_equal(new_poly, self._grid.poly):
+            return
+
+        self.get_logger().info(f"Fence changed ({len(new_poly)} vertices)")
         self.poly_msg = poly
-        self.poly = np.array([[p.x, p.y] for p in poly.points])
-        if len(self.poly) >= 3:
-            self._grid.load_poly(self.poly)
-            self._grid.plot_to_file()
-            self.poly_timer.cancel()
+        self.poly = new_poly
+        self._grid.load_poly(self.poly)
+        self.cur_cell = None
+        self._grid.plot_to_file()
 
     def local_position_callback(self, msg):
         """Gets local NED drone pos and heading."""
