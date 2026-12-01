@@ -32,6 +32,7 @@ class Grid():
         self.cell_size = 3  # meters
 
         self.filter = None
+        self.visibility_cell_pts = None
 
     def load_poly(self, poly: np.ndarray):
         self.poly = poly
@@ -58,6 +59,19 @@ class Grid():
         self.cell_cy = YY + self.cell_size / 2
 
         self.filter = CertaintyKalmanFilter((self.n_rows, self.n_cols), R=0.5)
+
+        offsets = (np.arange(3) + 0.5) * self.cell_size / 3
+        ox, oy = np.meshgrid(offsets, offsets)
+        sub_x = XX[..., None] + ox.ravel()
+        sub_y = YY[..., None] + oy.ravel()
+        self.visibility_cell_pts = np.stack([sub_x, sub_y], axis=-1)
+        self.visibility_cell_pts = np.concatenate(
+            [
+                self.visibility_cell_pts,
+                np.zeros((*self.visibility_cell_pts.shape[:-1], 1))
+            ], axis=-1
+        )
+
 
     def get_cur_cell(self, x, y):
         """Get mapped cell row, col from world x, y."""
@@ -92,6 +106,9 @@ class Grid():
         ax.set_ylabel('east (m)')
         fig.savefig('./fig.png')
         plt.close(fig)
+
+    def update_certainties(self, idx, detected: int, noise=None):
+        return self.filter.step(z=detected, i=idx, R=noise)
 
     @property
     def confidence(self):

@@ -4,17 +4,49 @@ from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSHistoryPolicy, QoSReli
 from pymavlink import mavutil
 from geometry_msgs.msg import Polygon, Point32, PointStamped
 import numpy as np
+import cv2
 
 from px4_msgs.msg import VehicleLocalPosition
 from nav_msgs.msg import OccupancyGrid
+from sensor_msgs.msg import Image
+from cv_bridge import CvBridge
 
 from mapper.grid import Grid
+from dataclasses import dataclass
 
 ### mavlink / other constants ###
 FENCE = mavutil.mavlink.MAV_MISSION_TYPE_FENCE
 VERTEX = mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION
 R = 6378137.0  # earth mean rad (6,371,000 meters)
+
+### TODO: put these into a yaml ###
 CAMERA_TILT = 45.0
+CAMERA_OFFSET = (0.0, 0.0, 0.15)
+COLS_PX = 848
+ROWS_PX = 480
+
+@dataclass
+class Camera:
+    tilt: float = 45.0
+    offset: tuple = (0.0, 0.0, 0.15)
+    cols_px: int = 848
+    rows_px: int = 480
+    fx: float = 87.0
+    fy: float = 58.0
+    min_sin: float = np.tan(np.radians(10.0))
+    tx: float = np.tan(np.radians(fx/2))
+    ty: float = np.tan(np.radians(fy/2))
+    max_range: float = 15.0  # metre
+
+    M: np.ndarray = None
+
+    def __post_init__(self):
+        ### Convert cam mat to [R, D, F] ###
+        t = np.radians(self.tilt)
+        f = np.array([np.cos(t), 0.0, np.sin(t)])
+        r = np.array([0.0, 1.0, 0.0])
+        self.M = np.stack([r, np.cross(f, r), f])
+
 
 def latlon_to_ned(lat, lon, lat0, lon0):
     """Converts lat, lon distances into north east coordinates."""
@@ -30,6 +62,7 @@ class MapperNode(Node):
         super().__init__("mapper_node")
         self.get_logger().info("MapperNode started")
         self.declare_parameter("mav_conn", "udpin:localhost:14540")
+        self.bridge = CvBridge()
 
         ### sub for getting reference lat/lon
         px4_qos = QoSProfile(
@@ -44,6 +77,13 @@ class MapperNode(Node):
             self.local_position_callback,
             px4_qos
         )
+        self.create_subscription(
+            Image,
+            '/depth_camera',
+            self.image_callback,
+            px4_qos
+        )
+        self.cam = Camera()
 
         ### publish for conf map + current target cell ###
         qos_profile_pub = QoSProfile(
@@ -77,8 +117,8 @@ class MapperNode(Node):
         self.ref_lat, self.ref_lon = None, None
 
         self.poly_timer = self.create_timer(5.0, self.read_polygon)
-        self.create_timer(2.0, self.conf_map_callback)
-        self.create_timer(2.0, self.target_cell_callback)
+        self.create_timer(0.02, self.conf_map_callback)
+        self.create_timer(0.02, self.target_cell_callback)
 
     def conf_map_callback(self):
         """Publish confidence map. Assumes ENU for conversion."""
@@ -175,8 +215,8 @@ class MapperNode(Node):
 
         self.get_logger().info(f"Fence changed ({len(new_poly)} vertices)")
         self.poly_msg = poly
-        self.poly = new_poly
-        self._grid.load_poly(self.poly)
+        poly = new_poly
+        self._grid.load_poly(poly)
         self.cur_cell = None
         self._grid.plot_to_file()
 
@@ -186,6 +226,62 @@ class MapperNode(Node):
             self.ref_lat, self.ref_lon = msg.ref_lat, msg.ref_lon
         self.drone_ned = np.array([msg.x, msg.y, msg.z])
         self.heading = msg.heading
+
+    def visible(self, pos, cam: Camera, R, pts):
+        """Point to cam projection via pinhole model, return if pt in FOV range."""
+        p_cam = pos + R @ cam.offset
+
+        dist_line = pts - p_cam
+        cam_frame_line = (cam.M @ R.T @ dist_line.T).T
+
+        in_frustum = (
+            (cam_frame_line[:, 2] > 0)
+            & (np.abs(cam_frame_line[:, 0]) <= cam.tx*cam_frame_line[:, 2])
+            & (np.abs(cam_frame_line[:, 1]) <= cam.ty*cam_frame_line[:, 2])
+        )
+
+        dist = np.linalg.norm(dist_line, axis=1)
+        grazing = dist_line[:, 2] / dist
+
+        ok = (
+            in_frustum
+            & (grazing >= cam.min_sin)
+            & (dist <= cam.max_range)
+        )
+        return ok
+
+    def image_callback(self, msg):
+        if self._grid.poly is None:
+            return
+        # TODO: add vision model inference on obstacles and define occlusion if needed
+        img = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
+
+        # rotation around z axis (yaw) offset.
+        R = np.array([
+            [np.cos(self.heading), -np.sin(self.heading), 0],
+            [np.sin(self.heading), np.cos(self.heading), 0],
+            [0, 0, 1]
+        ])
+
+        seen = self.visible(
+            self.drone_ned, self.cam, R, self._grid.visibility_cell_pts.reshape(-1, 3)
+        ).reshape(self._grid.n_rows, self._grid.n_cols, 9).mean(-1)
+        seen *= self._grid.inside_cells
+
+        ### get noise measurements based on range to cam ###
+        # TODO: add image x, y actualities and z
+        rng = np.linalg.norm(np.stack([
+            self._grid.cell_cx - self.drone_ned[0],
+            self._grid.cell_cy - self.drone_ned[1],
+            np.full_like(self._grid.cell_cx, -self.drone_ned[2])
+        ], axis=-1), axis=-1)
+        R_meas = (1 + 3 * (rng / 28.0) ** 2)
+
+        self._grid.update_certainties(
+            idx=np.nonzero(seen), 
+            detected=seen[seen > 0].astype(np.float32),
+            noise=R_meas[seen > 0] / seen[seen>0]
+        )
 
 
 def main(args=None):
